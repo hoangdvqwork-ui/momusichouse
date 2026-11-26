@@ -42,13 +42,16 @@ export default function DotGridHero() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const SPACING = 29; // ~22% more dots than the original 32px grid
-    const BASE_RADIUS = 1.3;
+    const SPACING = 16; // denser grid, so the logo silhouette reads with finer detail
+    const BASE_RADIUS = 2.2;
     const INFLUENCE = 200; // ripple reach, wider than the old static-push radius
     const MAX_PUSH = 10;
     const RIPPLE_SPEED = 2.2; // radians/sec, how fast the wave travels outward
     const RIPPLE_WAVELENGTH = 46; // px between ripple crests
     const AMBIENT_WAVELENGTH = 140; // tempo itself comes from the shared beat clock, see lib/beat.ts
+    const LOGO_ASPECT = 363.84 / 308.72; // Mo_logo viewBox
+    const LOGO_HEIGHT_RATIO = 0.78; // logo mark height, as a fraction of hero height
+    const LOGO_ALPHA_THRESHOLD = 0.15; // ignore near-transparent antialiased edge pixels
 
     let width = 0;
     let height = 0;
@@ -56,6 +59,63 @@ export default function DotGridHero() {
     let raf = 0;
     let lastScrollY = window.scrollY;
     const start = performance.now();
+
+    // The dot grid only renders where it falls inside the Mo logo mark --
+    // rasterize the logo into an offscreen canvas once per resize and read
+    // back a per-grid-point alpha mask, so draw() can stay a cheap lookup
+    // instead of sampling image data every frame.
+    const logoImg = new Image();
+    let logoLoaded = false;
+    let logoMask: Float32Array | null = null;
+    let maskCols = 0;
+    let maskRows = 0;
+
+    function buildLogoMask() {
+      if (!logoLoaded || width === 0 || height === 0) return;
+      const maskCanvas = document.createElement("canvas");
+      maskCanvas.width = width;
+      maskCanvas.height = height;
+      const mctx = maskCanvas.getContext("2d");
+      if (!mctx) return;
+
+      let targetHeight = height * LOGO_HEIGHT_RATIO;
+      let targetWidth = targetHeight * LOGO_ASPECT;
+      if (targetWidth > width * 0.9) {
+        targetWidth = width * 0.9;
+        targetHeight = targetWidth / LOGO_ASPECT;
+      }
+      mctx.drawImage(
+        logoImg,
+        (width - targetWidth) / 2,
+        (height - targetHeight) / 2,
+        targetWidth,
+        targetHeight
+      );
+      const { data } = mctx.getImageData(0, 0, width, height);
+
+      maskCols = Math.ceil(width / SPACING);
+      maskRows = Math.ceil(height / SPACING);
+      const mask = new Float32Array(maskCols * maskRows);
+
+      let i = 0;
+      for (let x = SPACING / 2; x < width; x += SPACING) {
+        let j = 0;
+        for (let y = SPACING / 2; y < height; y += SPACING) {
+          const px = Math.min(width - 1, Math.round(x));
+          const py = Math.min(height - 1, Math.round(y));
+          mask[i * maskRows + j] = data[(py * width + px) * 4 + 3] / 255;
+          j++;
+        }
+        i++;
+      }
+      logoMask = mask;
+    }
+
+    logoImg.onload = () => {
+      logoLoaded = true;
+      buildLogoMask();
+    };
+    logoImg.src = "/logo/Mo_logo_white.svg";
 
     function resize() {
       const el = canvas as HTMLCanvasElement;
@@ -66,6 +126,7 @@ export default function DotGridHero() {
       el.width = width * dpr;
       el.height = height * dpr;
       context.scale(dpr, dpr);
+      buildLogoMask();
     }
 
     function draw() {
@@ -81,8 +142,19 @@ export default function DotGridHero() {
       scrollVelocity.current += (rawVelocity - scrollVelocity.current) * 0.12;
       const scrollBoost = Math.min(1, Math.abs(scrollVelocity.current) / 18);
 
+      if (!logoMask) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+
+      let i = 0;
       for (let x = SPACING / 2; x < width; x += SPACING) {
+        let j = 0;
         for (let y = SPACING / 2; y < height; y += SPACING) {
+          const logoAlpha = logoMask[i * maskRows + j];
+          j++;
+          if (logoAlpha < LOGO_ALPHA_THRESHOLD) continue;
+
           const dx = x - mouse.current.x;
           const dy = y - mouse.current.y;
           const dist = Math.sqrt(dx * dx + dy * dy);
@@ -120,13 +192,15 @@ export default function DotGridHero() {
           const cr = Math.round(255 + (ACCENT.r - 255) * tint);
           const cg = Math.round(255 + (ACCENT.g - 255) * tint);
           const cb = Math.round(255 + (ACCENT.b - 255) * tint);
-          const alpha = 0.35 + ambientLift * 0.2 + tint * 0.35 + scrollBoost * 0.4;
+          const alpha =
+            (0.6 + ambientLift * 0.25 + tint * 0.35 + scrollBoost * 0.4) * logoAlpha;
 
           context.beginPath();
           context.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${Math.min(1, alpha)})`;
           context.arc(px, py, radius, 0, Math.PI * 2);
           context.fill();
         }
+        i++;
       }
 
       raf = requestAnimationFrame(draw);
